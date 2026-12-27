@@ -83,6 +83,7 @@ SNAPSHOT_METRICS = {
 EASY_HR_MAX = int(os.environ.get("GARMIN_EASY_HR_MAX", 152))
 THRESHOLD_HR_MIN = int(os.environ.get("GARMIN_THRESHOLD_HR_MIN", 170))
 SERIES_MAX_PER_RUN = 400
+LAPS_MAX_PER_RUN = 400        # сколько пробежек догружать кругами за запуск (первый раз — история понемногу)
 DRIFT_MAX_PACE_CHANGE = 0.05  # дрейф пульса — только для пробежек, где темп половин отличается не больше чем на 5%   # сколько пробежек догружать за запуск (первый раз — вся история понемногу)
 
 # Ошибки, при которых нет смысла продолжать (имена классов garminconnect)
@@ -124,6 +125,12 @@ def open_db() -> sqlite3.Connection:
         )""")
     con.execute("""
         CREATE TABLE IF NOT EXISTS activity_series (
+            activity_id INTEGER PRIMARY KEY,
+            payload     TEXT,
+            fetched_at  TEXT NOT NULL
+        )""")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS activity_laps_raw (
             activity_id INTEGER PRIMARY KEY,
             payload     TEXT,
             fetched_at  TEXT NOT NULL
@@ -308,6 +315,52 @@ def sync_activity_series(client, con: sqlite3.Connection) -> None:
     con.commit()
     if todo:
         log.info("Пульс по ходу пробежек: загружено %d, осталось %d", done, max(0, len(todo) - done))
+
+
+LAP_FIELDS = ("lapIndex", "intensityType", "wktStepIndex", "distance", "duration", "movingDuration",
+              "averageSpeed", "averageHR", "maxHR", "averageRunCadence", "averagePower", "elevationGain")
+
+
+def _laps_from_splits(splits) -> list | None:
+    """Из get_activity_splits оставляем только нужные поля каждого круга — компактно."""
+    laps = splits.get("lapDTOs") if isinstance(splits, dict) else None
+    if not isinstance(laps, list):
+        return None
+    return [{k: lap.get(k) for k in LAP_FIELDS if lap.get(k) is not None} for lap in laps if isinstance(lap, dict)]
+
+
+def sync_activity_laps(client, con: sqlite3.Connection) -> None:
+    """Круги пробежек (автокруги по 1 км или шаги тренировки — разминка, отрезки, отдых). Каждая загружается один раз."""
+    have = {r[0] for r in con.execute("SELECT activity_id FROM activity_laps_raw")}
+    todo = [a for a in build_activities(con) if _is_run(a["type"]) and a["activity_id"] and a["activity_id"] not in have]
+    todo.sort(key=lambda a: a["day"], reverse=True)   # сначала свежие
+    done = 0
+    for a in todo[:LAPS_MAX_PER_RUN]:
+        aid = a["activity_id"]
+        try:
+            splits = client.get_activity_splits(aid)
+        except AttributeError:
+            log.warning("get_activity_splits нет в этой версии garminconnect — пропускаю круги пробежек")
+            return
+        except Exception as exc:  # noqa: BLE001
+            if is_fatal(exc):
+                log.error("Остановка: %s: %s", type(exc).__name__, exc)
+                con.commit()
+                raise
+            log.warning("Круги пробежки %s (%s): %s: %s", aid, a["day"], type(exc).__name__, exc)
+            time.sleep(REQUEST_DELAY)
+            continue
+        laps = _laps_from_splits(splits)
+        con.execute("INSERT OR REPLACE INTO activity_laps_raw(activity_id, payload, fetched_at) VALUES (?,?,?)",
+                    (aid, json.dumps(laps) if laps else None, dt.datetime.now().isoformat(timespec="seconds")))
+        done += 1
+        if done % 20 == 0:
+            con.commit()
+            log.info("Круги пробежек: %d из %d", done, len(todo))
+        time.sleep(REQUEST_DELAY)
+    con.commit()
+    if todo:
+        log.info("Круги пробежек: загружено %d, осталось %d", done, max(0, len(todo) - done))
 
 
 def hr_zone_minutes(series: dict) -> tuple:
@@ -605,6 +658,61 @@ def build_activities(con: sqlite3.Connection) -> list[dict]:
     return rows
 
 
+LAP_COLUMNS = [
+    "activity_id", "day", "name", "lap", "step",
+    "distance_km", "duration_min", "time", "pace_s_km", "pace",
+    "avg_hr", "max_hr", "avg_cadence", "avg_power", "elev_gain_m",
+]
+# intensityType круга -> шаг тренировки по-русски (у автокругов обычно ACTIVE)
+LAP_STEP_NAMES = {"WARMUP": "разминка", "INTERVAL": "отрезок", "ACTIVE": "бег", "RECOVERY": "отдых",
+                  "REST": "отдых", "COOLDOWN": "заминка"}
+
+
+def build_laps(con: sqlite3.Connection) -> list[dict]:
+    """Одна строка на круг пробежки, в порядке тренировок и кругов."""
+    laps = {aid: p for aid, p in con.execute("SELECT activity_id, payload FROM activity_laps_raw") if p}
+    rows = []
+    for a in build_activities(con):
+        p = laps.get(a["activity_id"])
+        if not p:
+            continue
+        try:
+            items = json.loads(p)
+        except json.JSONDecodeError:
+            continue
+        items = items if isinstance(items, list) else []
+        # Garmin метит автокруги обычной пробежки как INTERVAL; «отрезок» — только если в тренировке есть
+        # разминка, отдых или заминка (т. е. это структурированная тренировка)
+        structured = any(str(lap.get("intensityType") or "").upper() in ("WARMUP", "RECOVERY", "REST", "COOLDOWN")
+                         for lap in items)
+        for i, lap in enumerate(items):
+            dist, dur = lap.get("distance") or 0, lap.get("movingDuration") or lap.get("duration") or 0
+            speed = lap.get("averageSpeed")
+            pace = 1000 / speed if isinstance(speed, (int, float)) and speed > 0 else (
+                dur * 1000 / dist if dist and dur else None)
+            itype = str(lap.get("intensityType") or "").upper()
+            if itype == "INTERVAL" and not structured:
+                itype = "ACTIVE"
+            rows.append({
+                "activity_id": a["activity_id"],
+                "day": a["day"],
+                "name": a["name"],
+                "lap": lap.get("lapIndex") or i + 1,
+                "step": LAP_STEP_NAMES.get(itype, itype.lower() or None),
+                "distance_km": round(dist / 1000, 2) if dist else None,
+                "duration_min": num1((lap.get("duration") or 0) / 60) or None,
+                "time": _hms(lap.get("duration")),
+                "pace_s_km": int(round(pace)) if pace else None,
+                "pace": _hms(pace),
+                "avg_hr": num1(lap.get("averageHR")),
+                "max_hr": num1(lap.get("maxHR")),
+                "avg_cadence": num1(lap.get("averageRunCadence")),
+                "avg_power": num1(lap.get("averagePower")),
+                "elev_gain_m": num1(lap.get("elevationGain")),
+            })
+    return rows
+
+
 RECORD_COLUMNS = ["type_id", "record", "value", "display", "day", "activity_id", "activity_name"]
 RECORD_NAMES = {1: "1 км", 2: "1 миля", 3: "5 км", 4: "10 км", 5: "Полумарафон", 6: "Марафон",
                 7: "Самая длинная пробежка", 8: "Самая длинная велопоездка", 9: "Максимальный набор высоты",
@@ -806,6 +914,7 @@ def build_profile(con: sqlite3.Connection) -> list[dict]:
 # Дополнительные таблицы: имя файла/таблицы SQLite, лист в Google-таблице, столбцы, построитель
 EXTRA_TABLES = [
     ("activities", "Тренировки", ACTIVITY_COLUMNS, build_activities),
+    ("laps", "Отрезки", LAP_COLUMNS, build_laps),
     ("records", "Рекорды", RECORD_COLUMNS, build_records),
     ("lactate_threshold", "Порог лактата", LT_COLUMNS, build_lactate),
     ("profile", "Профиль", PROFILE_COLUMNS, build_profile),
@@ -1099,6 +1208,7 @@ def main() -> int:
             sync(client, con, start, end, args.force)
             sync_snapshots(client, con)
             sync_activity_series(client, con)
+            sync_activity_laps(client, con)
         except Exception:  # noqa: BLE001  (фатальная ошибка уже залогирована)
             rows, extras = build_summary(con), build_extras(con)
             export_to_drive(con, args.export_dir, extras)
