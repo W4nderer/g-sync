@@ -659,7 +659,32 @@ ACTIVITY_COLUMNS = [
     "aerobic_te", "anaerobic_te", "te_label", "training_load", "vo2max", "kcal",
     "hr_easy_min", "hr_grey_min", "hr_hard_min", "hr_drift_pct",
     "weather_temp_c", "weather_feels_c", "weather_humidity_pct", "weather_wind_kmh", "weather_desc",
+    "stride_m", "gct_ms", "gct_balance_left_pct", "vert_osc_cm", "vert_ratio_pct",
 ]
+
+
+def _pick(a: dict, *keys: str):
+    """Первое числовое значение из нескольких возможных имён поля."""
+    for k in keys:
+        v = a.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return v
+    return None
+
+
+def running_dynamics(a: dict) -> dict:
+    """Динамика бега из сводки тренировки (есть, только если часы её записали). Garmin: шаг и колебание в см."""
+    stride = _pick(a, "avgStrideLength", "strideLength")
+    osc = _pick(a, "avgVerticalOscillation", "verticalOscillation")
+    if osc and osc > 30:          # на случай, если пришло в мм
+        osc = osc / 10
+    return {
+        "stride_m": round(stride / 100, 2) if stride else None,
+        "gct_ms": num1(_pick(a, "avgGroundContactTime", "groundContactTime")),
+        "gct_balance_left_pct": num1(_pick(a, "avgGroundContactBalanceLeft", "groundContactBalanceLeft")),
+        "vert_osc_cm": num1(osc),
+        "vert_ratio_pct": num1(_pick(a, "avgVerticalRatio", "verticalRatio")),
+    }
 
 
 def build_activities(con: sqlite3.Connection) -> list[dict]:
@@ -714,6 +739,7 @@ def build_activities(con: sqlite3.Connection) -> list[dict]:
                 "training_load": num1(a.get("activityTrainingLoad")),
                 "vo2max": a.get("vO2MaxValue"),
                 "kcal": num1(a.get("calories")),
+                **(running_dynamics(a) if running else {}),
             })
             zones, drift = (None, None, None), None
             if aid in series:
