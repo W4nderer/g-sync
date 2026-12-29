@@ -84,6 +84,7 @@ EASY_HR_MAX = int(os.environ.get("GARMIN_EASY_HR_MAX", 152))
 THRESHOLD_HR_MIN = int(os.environ.get("GARMIN_THRESHOLD_HR_MIN", 170))
 SERIES_MAX_PER_RUN = 400
 LAPS_MAX_PER_RUN = 400        # сколько пробежек догружать кругами за запуск (первый раз — история понемногу)
+WEATHER_MAX_PER_RUN = 400     # сколько пробежек догружать погодой за запуск
 DRIFT_MAX_PACE_CHANGE = 0.05  # дрейф пульса — только для пробежек, где темп половин отличается не больше чем на 5%   # сколько пробежек догружать за запуск (первый раз — вся история понемногу)
 
 # Ошибки, при которых нет смысла продолжать (имена классов garminconnect)
@@ -131,6 +132,12 @@ def open_db() -> sqlite3.Connection:
         )""")
     con.execute("""
         CREATE TABLE IF NOT EXISTS activity_laps_raw (
+            activity_id INTEGER PRIMARY KEY,
+            payload     TEXT,
+            fetched_at  TEXT NOT NULL
+        )""")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS activity_weather_raw (
             activity_id INTEGER PRIMARY KEY,
             payload     TEXT,
             fetched_at  TEXT NOT NULL
@@ -361,6 +368,61 @@ def sync_activity_laps(client, con: sqlite3.Connection) -> None:
     con.commit()
     if todo:
         log.info("Круги пробежек: загружено %d, осталось %d", done, max(0, len(todo) - done))
+
+
+def _is_outdoor_run(typ: str) -> bool:
+    return _is_run(typ) and not any(k in (typ or "") for k in ("treadmill", "indoor", "virtual"))
+
+
+def sync_activity_weather(client, con: sqlite3.Connection) -> None:
+    """Погода на старте пробежки (по данным Garmin Connect, не термометр часов). Каждая загружается один раз."""
+    have = {r[0] for r in con.execute("SELECT activity_id FROM activity_weather_raw")}
+    todo = [a for a in build_activities(con)
+            if _is_outdoor_run(a["type"]) and a["activity_id"] and a["activity_id"] not in have]
+    todo.sort(key=lambda a: a["day"], reverse=True)   # сначала свежие
+    done = 0
+    for a in todo[:WEATHER_MAX_PER_RUN]:
+        aid = a["activity_id"]
+        try:
+            weather = client.get_activity_weather(aid)
+        except AttributeError:
+            log.warning("get_activity_weather нет в этой версии garminconnect — пропускаю погоду")
+            return
+        except Exception as exc:  # noqa: BLE001
+            if is_fatal(exc):
+                log.error("Остановка: %s: %s", type(exc).__name__, exc)
+                con.commit()
+                raise
+            log.warning("Погода пробежки %s (%s): %s: %s", aid, a["day"], type(exc).__name__, exc)
+            time.sleep(REQUEST_DELAY)
+            continue
+        con.execute("INSERT OR REPLACE INTO activity_weather_raw(activity_id, payload, fetched_at) VALUES (?,?,?)",
+                    (aid, json.dumps(weather) if isinstance(weather, dict) and weather else None,
+                     dt.datetime.now().isoformat(timespec="seconds")))
+        done += 1
+        if done % 20 == 0:
+            con.commit()
+            log.info("Погода пробежек: %d из %d", done, len(todo))
+        time.sleep(REQUEST_DELAY)
+    con.commit()
+    if todo:
+        log.info("Погода пробежек: загружено %d, осталось %d", done, max(0, len(todo) - done))
+
+
+def _f_to_c(v):
+    return round((v - 32) * 5 / 9, 1) if isinstance(v, (int, float)) else None
+
+
+def weather_fields(w: dict) -> dict:
+    """Garmin отдаёт погоду в имперских единицах: температура в °F, ветер в милях/ч."""
+    wind = w.get("windSpeed")
+    return {
+        "weather_temp_c": _f_to_c(w.get("temp")),
+        "weather_feels_c": _f_to_c(w.get("apparentTemp")),
+        "weather_humidity_pct": w.get("relativeHumidity"),
+        "weather_wind_kmh": round(wind * 1.609, 1) if isinstance(wind, (int, float)) else None,
+        "weather_desc": dig(w, "weatherTypeDTO.desc"),
+    }
 
 
 def hr_zone_minutes(series: dict) -> tuple:
@@ -596,6 +658,7 @@ ACTIVITY_COLUMNS = [
     "avg_hr", "max_hr", "avg_cadence", "avg_power", "elev_gain_m",
     "aerobic_te", "anaerobic_te", "te_label", "training_load", "vo2max", "kcal",
     "hr_easy_min", "hr_grey_min", "hr_hard_min", "hr_drift_pct",
+    "weather_temp_c", "weather_feels_c", "weather_humidity_pct", "weather_wind_kmh", "weather_desc",
 ]
 
 
@@ -605,6 +668,11 @@ def build_activities(con: sqlite3.Connection) -> list[dict]:
     series = {}
     try:
         series = {aid: p for aid, p in con.execute("SELECT activity_id, payload FROM activity_series") if p}
+    except sqlite3.OperationalError:
+        pass
+    weather = {}
+    try:
+        weather = {aid: p for aid, p in con.execute("SELECT activity_id, payload FROM activity_weather_raw") if p}
     except sqlite3.OperationalError:
         pass
     for day, payload in con.execute("SELECT day, payload FROM raw_daily WHERE metric='activities' ORDER BY day"):
@@ -655,6 +723,13 @@ def build_activities(con: sqlite3.Connection) -> list[dict]:
                 except (json.JSONDecodeError, TypeError, IndexError):
                     pass
             rows[-1].update({"hr_easy_min": zones[0], "hr_grey_min": zones[1], "hr_hard_min": zones[2], "hr_drift_pct": drift})
+            if aid in weather:
+                try:
+                    w = json.loads(weather[aid])
+                    if isinstance(w, dict):
+                        rows[-1].update(weather_fields(w))
+                except (json.JSONDecodeError, TypeError):
+                    pass
     return rows
 
 
@@ -1209,6 +1284,7 @@ def main() -> int:
             sync_snapshots(client, con)
             sync_activity_series(client, con)
             sync_activity_laps(client, con)
+            sync_activity_weather(client, con)
         except Exception:  # noqa: BLE001  (фатальная ошибка уже залогирована)
             rows, extras = build_summary(con), build_extras(con)
             export_to_drive(con, args.export_dir, extras)
