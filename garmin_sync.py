@@ -85,6 +85,7 @@ THRESHOLD_HR_MIN = int(os.environ.get("GARMIN_THRESHOLD_HR_MIN", 170))
 SERIES_MAX_PER_RUN = 400
 LAPS_MAX_PER_RUN = 400        # сколько пробежек догружать кругами за запуск (первый раз — история понемногу)
 WEATHER_MAX_PER_RUN = 400     # сколько пробежек догружать погодой за запуск
+WEATHER_RETRY_DAYS = 7        # пустую погоду запрашивать повторно, пока пробежке не больше стольких дней
 DRIFT_MAX_PACE_CHANGE = 0.05  # дрейф пульса — только для пробежек, где темп половин отличается не больше чем на 5%   # сколько пробежек догружать за запуск (первый раз — вся история понемногу)
 
 # Ошибки, при которых нет смысла продолжать (имена классов garminconnect)
@@ -375,10 +376,14 @@ def _is_outdoor_run(typ: str) -> bool:
 
 
 def sync_activity_weather(client, con: sqlite3.Connection) -> None:
-    """Погода на старте пробежки (по данным Garmin Connect, не термометр часов). Каждая загружается один раз."""
-    have = {r[0] for r in con.execute("SELECT activity_id FROM activity_weather_raw")}
+    """Погода на старте пробежки (по данным Garmin Connect, не термометр часов). Каждая загружается один раз;
+    пустой ответ у свежих пробежек запрашивается повторно."""
+    have = {aid: filled for aid, filled in
+            con.execute("SELECT activity_id, payload IS NOT NULL FROM activity_weather_raw")}
+    retry_from = (dt.date.today() - dt.timedelta(days=WEATHER_RETRY_DAYS)).isoformat()
     todo = [a for a in build_activities(con)
-            if _is_outdoor_run(a["type"]) and a["activity_id"] and a["activity_id"] not in have]
+            if _is_outdoor_run(a["type"]) and a["activity_id"]
+            and (a["activity_id"] not in have or (not have[a["activity_id"]] and a["day"] >= retry_from))]
     todo.sort(key=lambda a: a["day"], reverse=True)   # сначала свежие
     done = 0
     for a in todo[:WEATHER_MAX_PER_RUN]:
